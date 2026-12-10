@@ -11,6 +11,7 @@ object ChmNative {
     external fun nativeGetTocJson(handle: Long): String
     external fun nativeReadFile(handle: Long, path: String): ByteArray?
     external fun nativeReadHtmlUtf8(handle: Long, path: String): String?
+    external fun nativeGetCharsetName(handle: Long): String
     external fun nativeSearchJson(
         handle: Long,
         query: String,

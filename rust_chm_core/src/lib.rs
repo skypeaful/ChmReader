@@ -351,6 +351,242 @@ fn is_html_path(path: &str) -> bool {
     lower.ends_with(".htm") || lower.ends_with(".html") || lower.ends_with(".xhtml")
 }
 
+// CHM authors frequently package whole chapters as MHTML rather than HTML.
+// These entries are navigable documents and must be eligible as the home page.
+fn is_document_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    is_html_path(&lower) || lower.ends_with(".mht") || lower.ends_with(".mhtml")
+}
+
+fn is_mhtml_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".mht") || lower.ends_with(".mhtml")
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from > haystack.len() || needle.len() > haystack.len().saturating_sub(from) {
+        return None;
+    }
+    haystack[from..]
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|offset| from + offset)
+}
+
+fn find_mime_header_separator(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    let crlf = find_bytes(bytes, b"\r\n\r\n", from).map(|at| (at, at + 4));
+    let lf = find_bytes(bytes, b"\n\n", from).map(|at| (at, at + 2));
+    match (crlf, lf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn parse_mime_headers(bytes: &[u8]) -> HashMap<String, String> {
+    let raw = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+    let mut headers = HashMap::new();
+    let mut current_name = String::new();
+    for line in raw.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if !current_name.is_empty() {
+                let value = headers.entry(current_name.clone()).or_insert_with(String::new);
+                value.push(' ');
+                value.push_str(line.trim());
+            }
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            current_name = name.trim().to_ascii_lowercase();
+            headers.insert(current_name.clone(), value.trim().to_string());
+        }
+    }
+    headers
+}
+
+fn mime_parameter(value: &str, wanted: &str) -> Option<String> {
+    for item in value.split(';').skip(1) {
+        if let Some((name, parameter)) = item.split_once('=') {
+            if name.trim().eq_ignore_ascii_case(wanted) {
+                return Some(parameter.trim().trim_matches('"').trim_matches('\'').to_string());
+            }
+        }
+    }
+    None
+}
+
+fn decode_base64_mime(bytes: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(bytes.len() * 3 / 4);
+    let mut accumulator: u32 = 0;
+    let mut bits: u32 = 0;
+    for &byte in bytes {
+        let value = match byte {
+            b'A'..=b'Z' => (byte - b'A') as u32,
+            b'a'..=b'z' => (byte - b'a' + 26) as u32,
+            b'0'..=b'9' => (byte - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            _ => continue,
+        };
+        accumulator = (accumulator << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push(((accumulator >> bits) & 0xff) as u8);
+        }
+    }
+    output
+}
+
+fn decode_quoted_printable_mime(bytes: &[u8]) -> Vec<u8> {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'=' {
+            if index + 2 < bytes.len() && bytes[index + 1] == b'\r' && bytes[index + 2] == b'\n' {
+                index += 3;
+                continue;
+            }
+            if index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
+                index += 2;
+                continue;
+            }
+            if index + 2 < bytes.len() {
+                if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                    output.push((high << 4) | low);
+                    index += 3;
+                    continue;
+                }
+            }
+        }
+        output.push(bytes[index]);
+        index += 1;
+    }
+    output
+}
+
+fn decode_mime_body(bytes: &[u8], transfer_encoding: Option<&str>) -> Vec<u8> {
+    match transfer_encoding.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "base64" => decode_base64_mime(bytes),
+        "quoted-printable" => decode_quoted_printable_mime(bytes),
+        _ => bytes.to_vec(),
+    }
+}
+
+fn decode_mime_text(bytes: &[u8], charset: Option<&str>, lcid: u32) -> String {
+    if bytes.starts_with(&[0xef, 0xbb, 0xbf])
+        || bytes.starts_with(&[0xff, 0xfe])
+        || bytes.starts_with(&[0xfe, 0xff])
+    {
+        return decode_bytes_to_utf8_with_lcid(bytes, lcid);
+    }
+    if let Some(label) = charset {
+        if let Some(encoding) = Encoding::for_label(label.trim().as_bytes()) {
+            let (text, _, _) = encoding.decode(bytes);
+            return text.into_owned();
+        }
+    }
+    decode_bytes_to_utf8_with_lcid(bytes, lcid)
+}
+
+/// Extract the root HTML entity from a MHTML document for full-text search.
+/// The Android renderer has a richer MIME converter; this native helper only
+/// needs the decoded HTML part and deliberately ignores binary attachments.
+fn extract_mhtml_html(bytes: &[u8], lcid: u32) -> Option<String> {
+    let (top_header_end, top_body_start) = find_mime_header_separator(bytes, 0)?;
+    let top_headers = parse_mime_headers(&bytes[..top_header_end]);
+    let top_type = top_headers.get("content-type").cloned().unwrap_or_default();
+    let boundary = mime_parameter(&top_type, "boundary");
+    if boundary.as_deref().unwrap_or("").is_empty() {
+        let body = decode_mime_body(
+            &bytes[top_body_start..],
+            top_headers.get("content-transfer-encoding").map(String::as_str),
+        );
+        return Some(decode_mime_text(
+            &body,
+            mime_parameter(&top_type, "charset").as_deref(),
+            lcid,
+        ));
+    }
+
+    let marker = format!("--{}", boundary.unwrap()).into_bytes();
+    let start_content_id = mime_parameter(&top_type, "start")
+        .map(|value| value.trim().trim_matches('<').trim_matches('>').to_ascii_lowercase());
+    let mut position = top_body_start;
+    let mut first_html: Option<String> = None;
+
+    while let Some(marker_at) = find_bytes(bytes, &marker, position) {
+        let mut header_start = marker_at + marker.len();
+        if bytes
+            .get(header_start..header_start.saturating_add(2))
+            .map(|value| value == b"--")
+            .unwrap_or(false)
+        {
+            break;
+        }
+        if bytes
+            .get(header_start..header_start.saturating_add(2))
+            .map(|value| value == b"\r\n")
+            .unwrap_or(false)
+        {
+            header_start += 2;
+        } else if bytes.get(header_start) == Some(&b'\n') {
+            header_start += 1;
+        }
+        let Some((header_end, body_start)) = find_mime_header_separator(bytes, header_start) else {
+            break;
+        };
+        let headers = parse_mime_headers(&bytes[header_start..header_end]);
+        let content_type = headers.get("content-type").cloned().unwrap_or_default();
+        let type_lower = content_type.to_ascii_lowercase();
+        let is_html = type_lower.starts_with("text/html") || type_lower.starts_with("application/xhtml+xml");
+        let next_boundary = find_bytes(bytes, &marker, body_start).unwrap_or(bytes.len());
+        let mut body_end = next_boundary;
+        if body_end >= 2 && &bytes[body_end - 2..body_end] == b"\r\n" {
+            body_end -= 2;
+        } else if body_end >= 1 && bytes[body_end - 1] == b'\n' {
+            body_end -= 1;
+        }
+
+        if is_html {
+            let decoded = decode_mime_body(
+                &bytes[body_start..body_end],
+                headers.get("content-transfer-encoding").map(String::as_str),
+            );
+            let html = decode_mime_text(
+                &decoded,
+                mime_parameter(&content_type, "charset").as_deref(),
+                lcid,
+            );
+            let content_id = headers
+                .get("content-id")
+                .map(|value| value.trim().trim_matches('<').trim_matches('>').to_ascii_lowercase());
+            if start_content_id.as_ref().is_some_and(|start| content_id.as_ref() == Some(start)) {
+                return Some(html);
+            }
+            if first_html.is_none() {
+                first_html = Some(html);
+            }
+        }
+        if next_boundary >= bytes.len() {
+            break;
+        }
+        position = next_boundary;
+    }
+    first_html
+}
+
 fn extract_html_title(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
     let start = lower.find("<title")?;
@@ -497,7 +733,7 @@ pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeOpen(
 
     if toc.is_empty() {
         for p in &entries {
-            if is_html_path(p) {
+            if is_document_path(p) {
                 let name = p.rsplit('/').next().unwrap_or(p).to_string();
                 toc.push(TocItem {
                     title: name,
@@ -530,11 +766,11 @@ pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeOpen(
                 .iter()
                 .find(|p| {
                     let l = p.to_ascii_lowercase();
-                    l.ends_with("/index.htm") || l.ends_with("/index.html")
+                    l.ends_with("/index.htm") || l.ends_with("/index.html") || l.ends_with("/index.mht")
                 })
                 .cloned()
         })
-        .or_else(|| entries.iter().find(|p| is_html_path(p)).cloned())
+        .or_else(|| entries.iter().find(|p| is_document_path(p)).cloned())
         .unwrap_or_default();
 
     let title = sys_title.unwrap_or_else(|| {
@@ -689,6 +925,25 @@ pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeReadHtmlUtf8(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeGetCharsetName(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    let charset = if let Ok(map) = SESSIONS.lock() {
+        map.get(&handle)
+            .map(|session| encoding_from_lcid(session.lcid).name().to_string())
+            .unwrap_or_else(|| "UTF-8".to_string())
+    } else {
+        "UTF-8".to_string()
+    };
+
+    env.new_string(charset)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeSearchJson(
     mut env: JNIEnv,
     _class: JClass,
@@ -716,19 +971,24 @@ pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeSearchJson(
         if let Ok(mut map) = SESSIONS.lock() {
             if let Some(session) = map.get_mut(&handle) {
                 let lcid = session.lcid;
-                let html_paths: Vec<String> = session
+                let document_paths: Vec<String> = session
                     .entries
                     .iter()
-                    .filter(|p| is_html_path(p))
+                    .filter(|p| is_document_path(p))
                     .cloned()
                     .collect();
 
-                for p in html_paths {
+                for p in document_paths {
                     if hits.len() >= limit {
                         break;
                     }
                     if let Ok(bytes) = session.chm.read_path(&p) {
-                        let html = decode_bytes_to_utf8_with_lcid(&bytes, lcid);
+                        let html = if is_mhtml_path(&p) {
+                            extract_mhtml_html(&bytes, lcid)
+                                .unwrap_or_else(|| decode_bytes_to_utf8_with_lcid(&bytes, lcid))
+                        } else {
+                            decode_bytes_to_utf8_with_lcid(&bytes, lcid)
+                        };
                         let plain = strip_html_to_text(&html);
                         let lower = plain.to_lowercase();
                         if let Some(pos) = find_match_byte_pos(&lower, &needle, is_whole) {
@@ -757,4 +1017,21 @@ pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeSearchJson(
     env.new_string(json)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+#[cfg(test)]
+mod mhtml_search_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_quoted_printable_root_html_from_mhtml() {
+        let source = b"MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"mix\"; start=\"<root>\"\r\n\r\n--mix\r\nContent-Type: text/html; charset=\"UTF-8\"\r\nContent-ID: <root>\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<html><body>Xin ch=C3=A0o Vi=E1=BB=87t Nam</body></html>\r\n--mix--\r\n";
+        let html = extract_mhtml_html(source, 0x042a).expect("root HTML part should be extracted");
+        assert!(html.contains("Xin chào Việt Nam"));
+    }
+
+    #[test]
+    fn decodes_base64_mime_body() {
+        assert_eq!(decode_base64_mime(b"SGVsbG8gVmlldCBOb20h\r\n"), b"Hello Viet Nam!");
+    }
 }

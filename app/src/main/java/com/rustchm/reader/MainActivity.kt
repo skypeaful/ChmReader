@@ -6,6 +6,8 @@ import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.text.Editable
@@ -16,6 +18,10 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.ConsoleMessage
+import android.webkit.JsResult
+import android.webkit.JsPromptResult
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -66,8 +72,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etInPageQuery: EditText
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pageLoadToken = 0
+    private var progressTimeout: Runnable? = null
 
-    private var chmHandle: Long = -1L
+    @Volatile private var chmHandle: Long = -1L
+    private var openRequestToken: Int = 0
     private var currentPfd: ParcelFileDescriptor? = null
     private var currentFilePath: String = ""
     private var currentBookTitle: String = "CHM Reader"
@@ -102,10 +112,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        openRequestToken++
+        progressTimeout?.let { mainHandler.removeCallbacks(it) }
+        progressTimeout = null
         saveCurrentReadingPosition()
         closeCurrentChm()
         ioExecutor.shutdownNow()
+        if (::webView.isInitialized) {
+            webView.stopLoading()
+            webView.removeAllViews()
+            webView.destroy()
+        }
+        super.onDestroy()
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
@@ -237,8 +255,10 @@ class MainActivity : AppCompatActivity() {
                 javaScriptEnabled = !prefs.disableJavascript
                 domStorageEnabled = true
                 databaseEnabled = true
-                allowFileAccess = true
-                allowContentAccess = true
+                // CHM content is served through the virtual HTTPS origin; do not
+                // expose arbitrary local files to scripts embedded in a book.
+                allowFileAccess = false
+                allowContentAccess = false
                 javaScriptCanOpenWindowsAutomatically = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 builtInZoomControls = false
@@ -257,7 +277,9 @@ class MainActivity : AppCompatActivity() {
                 ): WebResourceResponse? {
                     val uri = request?.url ?: return null
                     if (uri.host != VIRTUAL_HOST) return null
-                    val path = uri.path ?: "/"
+                    // Keep percent escapes intact here. The Rust path resolver
+                    // performs exactly one percent-decoding pass.
+                    val path = uri.encodedPath ?: "/"
                     return serveFromRust(path)
                 }
 
@@ -280,10 +302,20 @@ class MainActivity : AppCompatActivity() {
                     return false
                 }
 
+                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    if (url?.startsWith(VIRTUAL_BASE) == true) showPageLoading()
+                }
+
+                override fun onPageCommitVisible(view: WebView?, url: String?) {
+                    super.onPageCommitVisible(view, url)
+                    if (url?.startsWith(VIRTUAL_BASE) == true) finishPageLoading()
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    progressBar.visibility = View.GONE
                     if (url != null && url.startsWith(VIRTUAL_BASE)) {
+                        finishPageLoading()
                         val u = Uri.parse(url)
                         u.path?.let { currentPagePath = it }
                     }
@@ -292,6 +324,97 @@ class MainActivity : AppCompatActivity() {
                         pendingScrollY = -1
                         view?.postDelayed({ view.scrollTo(0, targetY) }, 120L)
                     }
+                }
+
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: android.webkit.WebResourceError?
+                ) {
+                    super.onReceivedError(view, request, error)
+                    if (request?.isForMainFrame == true) finishPageLoading()
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?
+                ) {
+                    super.onReceivedHttpError(view, request, errorResponse)
+                    if (request?.isForMainFrame == true) finishPageLoading()
+                }
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onJsAlert(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: JsResult?
+                ): Boolean {
+                    if (isFinishing || isDestroyed) {
+                        result?.cancel()
+                        return true
+                    }
+                    AlertDialog.Builder(this@MainActivity)
+                        .setMessage(message.orEmpty())
+                        .setPositiveButton(android.R.string.ok) { _, _ -> result?.confirm() }
+                        .setOnCancelListener { result?.cancel() }
+                        .show()
+                    return true
+                }
+
+                override fun onJsConfirm(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: JsResult?
+                ): Boolean {
+                    if (isFinishing || isDestroyed) {
+                        result?.cancel()
+                        return true
+                    }
+                    AlertDialog.Builder(this@MainActivity)
+                        .setMessage(message.orEmpty())
+                        .setPositiveButton(android.R.string.ok) { _, _ -> result?.confirm() }
+                        .setNegativeButton(android.R.string.cancel) { _, _ -> result?.cancel() }
+                        .setOnCancelListener { result?.cancel() }
+                        .show()
+                    return true
+                }
+
+                override fun onJsPrompt(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    defaultValue: String?,
+                    result: JsPromptResult?
+                ): Boolean {
+                    if (isFinishing || isDestroyed) {
+                        result?.cancel()
+                        return true
+                    }
+                    val input = EditText(this@MainActivity).apply {
+                        setText(defaultValue.orEmpty())
+                        setSelection(text.length)
+                    }
+                    AlertDialog.Builder(this@MainActivity)
+                        .setMessage(message.orEmpty())
+                        .setView(input)
+                        .setPositiveButton(android.R.string.ok) { _, _ ->
+                            result?.confirm(input.text?.toString().orEmpty())
+                        }
+                        .setNegativeButton(android.R.string.cancel) { _, _ -> result?.cancel() }
+                        .setOnCancelListener { result?.cancel() }
+                        .show()
+                    return true
+                }
+
+                override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
+                    android.util.Log.d(
+                        "ChmReader-JS",
+                        "${consoleMessage.message()} (${consoleMessage.sourceId()}:${consoleMessage.lineNumber()})"
+                    )
+                    return true
                 }
             }
         }
@@ -457,11 +580,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (uri.scheme == "content") {
-            progressBar.visibility = View.VISIBLE
+            showPageLoading()
             try {
                 val pfd = contentResolver.openFileDescriptor(uri, "r")
                 if (pfd == null) {
-                    progressBar.visibility = View.GONE
+                    finishPageLoading()
                     Toast.makeText(this, "Không mở được file CHM từ URI", Toast.LENGTH_LONG).show()
                     return
                 }
@@ -469,7 +592,7 @@ class MainActivity : AppCompatActivity() {
                 val fdPath = "/proc/self/fd/${pfd.fd}"
                 openChmFile(fdPath, displayName, pfd, persistKey = uri.toString())
             } catch (e: Exception) {
-                progressBar.visibility = View.GONE
+                finishPageLoading()
                 Toast.makeText(this, "Lỗi mở URI: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }
@@ -495,26 +618,47 @@ class MainActivity : AppCompatActivity() {
         pfd: ParcelFileDescriptor?,
         persistKey: String = nativePath
     ) {
-        progressBar.visibility = View.VISIBLE
-        ioExecutor.execute {
-            try {
-                closeCurrentChm()
-                currentPfd = pfd
+        // This method is called on the UI thread. Invalidate older pending opens
+        // before starting another native open operation.
+        openRequestToken++
+        val requestToken = openRequestToken
+        showPageLoading()
+        webView.stopLoading()
 
-                val handle = ChmNative.nativeOpen(nativePath)
-                if (handle <= 0L) {
+        val oldHandle = chmHandle
+        chmHandle = -1L
+        val oldPfd = currentPfd
+        currentPfd = null
+
+        ioExecutor.execute {
+            if (oldHandle > 0L) {
+                try { ChmNative.nativeClose(oldHandle) } catch (_: Throwable) {}
+            }
+            try { oldPfd?.close() } catch (_: Exception) {}
+
+            var newHandle = -1L
+            try {
+                newHandle = ChmNative.nativeOpen(nativePath)
+                if (newHandle <= 0L) {
+                    try { pfd?.close() } catch (_: Exception) {}
                     runOnUiThread {
-                        progressBar.visibility = View.GONE
-                        Toast.makeText(this, "Không đọc được file CHM: $displayName", Toast.LENGTH_LONG).show()
+                        if (requestToken == openRequestToken && !isFinishing && !isDestroyed) {
+                            finishPageLoading()
+                            Toast.makeText(
+                                this,
+                                "Không đọc được file CHM: $displayName",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                     }
                     return@execute
                 }
 
-                val infoJson = JSONObject(ChmNative.nativeGetInfoJson(handle))
+                val infoJson = JSONObject(ChmNative.nativeGetInfoJson(newHandle))
                 val title = infoJson.optString("title", displayName).ifBlank { displayName }
                 val defTopic = infoJson.optString("defaultTopic", "")
 
-                val tocArr = JSONArray(ChmNative.nativeGetTocJson(handle))
+                val tocArr = JSONArray(ChmNative.nativeGetTocJson(newHandle))
                 val parsedToc = mutableListOf<TocEntry>()
                 for (i in 0 until tocArr.length()) {
                     val o = tocArr.getJSONObject(i)
@@ -527,39 +671,57 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
 
-                chmHandle = handle
-                currentFilePath = persistKey
-                currentBookTitle = title
-                defaultTopicPath = defTopic
-                tocList = parsedToc
-
                 val lastPos = prefs.getLastPosition(persistKey)
                 val startPage = lastPos?.first?.takeIf { it.isNotBlank() } ?: defTopic
                 val startScroll = lastPos?.second ?: 0
 
                 runOnUiThread {
+                    if (requestToken != openRequestToken || isFinishing || isDestroyed) {
+                        try { ChmNative.nativeClose(newHandle) } catch (_: Throwable) {}
+                        try { pfd?.close() } catch (_: Exception) {}
+                        return@runOnUiThread
+                    }
+
+                    chmHandle = newHandle
+                    currentPfd = pfd
+                    currentFilePath = persistKey
+                    currentBookTitle = title
+                    defaultTopicPath = defTopic
+                    currentPagePath = ""
+                    tocList = parsedToc
                     this.title = title
+
                     if (startPage.isNotBlank()) {
                         loadChmPage(startPage, startScroll)
                     } else {
-                        progressBar.visibility = View.GONE
-                        Toast.makeText(this, "CHM không có trang HTML nào", Toast.LENGTH_SHORT).show()
+                        finishPageLoading()
+                        Toast.makeText(
+                            this,
+                            "CHM không có trang HTML/MHT nào",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 }
             } catch (e: Throwable) {
+                if (newHandle > 0L) {
+                    try { ChmNative.nativeClose(newHandle) } catch (_: Throwable) {}
+                }
+                try { pfd?.close() } catch (_: Exception) {}
                 runOnUiThread {
-                    progressBar.visibility = View.GONE
-                    Toast.makeText(this, "Lỗi đọc CHM: ${e.message}", Toast.LENGTH_LONG).show()
+                    if (requestToken == openRequestToken && !isFinishing && !isDestroyed) {
+                        finishPageLoading()
+                        Toast.makeText(this, "Lỗi đọc CHM: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
                 }
             }
         }
     }
 
     private fun closeCurrentChm() {
-        val h = chmHandle
-        if (h > 0L) {
-            chmHandle = -1L
-            ChmNative.nativeClose(h)
+        val oldHandle = chmHandle
+        chmHandle = -1L
+        if (oldHandle > 0L) {
+            try { ChmNative.nativeClose(oldHandle) } catch (_: Throwable) {}
         }
         try {
             currentPfd?.close()
@@ -569,15 +731,53 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadChmPage(path: String, scrollY: Int = 0) {
-        val norm = if (path.startsWith("/")) path else "/$path"
+        val raw = path.trim().replace('\\', '/')
+        val cleanPath = raw.substringBefore('#').substringBefore('?')
+        val norm = if (cleanPath.startsWith("/")) cleanPath else "/$cleanPath"
+        val fragment = raw.substringAfter('#', "").takeIf { raw.contains('#') }
         currentPagePath = norm
         pendingScrollY = scrollY
+        showPageLoading()
+        try {
+            // Encode the path as a path component (preserving '/') and keep an
+            // optional anchor separate so it is not mistaken for a CHM filename.
+            val target = VIRTUAL_BASE + Uri.encode(norm, "/") +
+                (fragment?.let { "#${Uri.encode(it)}" } ?: "")
+            webView.loadUrl(target)
+        } catch (e: Exception) {
+            finishPageLoading()
+            Toast.makeText(this, "Không tải được trang CHM: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun showPageLoading() {
+        if (!::progressBar.isInitialized) return
+        pageLoadToken++
+        val token = pageLoadToken
         progressBar.visibility = View.VISIBLE
-        webView.loadUrl("$VIRTUAL_BASE$norm")
+        progressTimeout?.let { mainHandler.removeCallbacks(it) }
+        val timeout = Runnable {
+            if (token == pageLoadToken) {
+                progressBar.visibility = View.GONE
+                progressTimeout = null
+            }
+        }
+        progressTimeout = timeout
+        // A broken script or a never-ending sub-resource must not leave the
+        // reader showing an endless loading indicator.
+        mainHandler.postDelayed(timeout, 20_000L)
+    }
+
+    private fun finishPageLoading() {
+        if (!::progressBar.isInitialized) return
+        pageLoadToken++
+        progressTimeout?.let { mainHandler.removeCallbacks(it) }
+        progressTimeout = null
+        progressBar.visibility = View.GONE
     }
 
     private fun saveCurrentReadingPosition() {
-        if (currentFilePath.isNotBlank() && currentPagePath.isNotBlank()) {
+        if (::webView.isInitialized && currentFilePath.isNotBlank() && currentPagePath.isNotBlank()) {
             prefs.saveRecentFile(
                 path = currentFilePath,
                 name = currentBookTitle.ifBlank { File(currentFilePath).name },
@@ -588,7 +788,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun serveFromRust(path: String): WebResourceResponse {
-        val corsHeaders = mapOf("Access-Control-Allow-Origin" to "*")
+        val corsHeaders = mapOf(
+            "Access-Control-Allow-Origin" to "*",
+            "Access-Control-Allow-Methods" to "GET, OPTIONS",
+            "Access-Control-Allow-Headers" to "Content-Type",
+            "Cache-Control" to "no-store"
+        )
         val handle = chmHandle
         if (handle <= 0L) {
             return WebResourceResponse(
@@ -602,52 +807,79 @@ class MainActivity : AppCompatActivity() {
         }
 
         val lower = path.lowercase(Locale.ROOT)
+        val isMhtml = lower.endsWith(".mht") || lower.endsWith(".mhtml")
         val isHtml = lower.endsWith(".htm") || lower.endsWith(".html") || lower.endsWith(".xhtml")
+        val isTextAsset = lower.endsWith(".js") || lower.endsWith(".mjs") ||
+            lower.endsWith(".css") || lower.endsWith(".svg") || lower.endsWith(".xml") ||
+            lower.endsWith(".json") || lower.endsWith(".txt") || lower.endsWith(".map")
 
-        return if (isHtml) {
+        if (isMhtml) {
+            val rawMhtml = ChmNative.nativeReadFile(handle, path)
+                ?: return WebResourceResponse(
+                    "text/html", "UTF-8", 404, "Not Found", corsHeaders,
+                    ByteArrayInputStream("<h3>MHT page not found: ${path}</h3>".toByteArray(Charsets.UTF_8))
+                )
+            val fallbackCharset = try {
+                ChmNative.nativeGetCharsetName(handle)
+            } catch (_: Exception) {
+                "windows-1258"
+            }
+            // `path` is already URI-encoded by shouldInterceptRequest.
+            // Encoding it a second time would turn %20 into %2520 and break
+            // Content-Location matching for MHT resources with spaces.
+            val pageUrl = "$VIRTUAL_BASE$path"
+            val html = MhtmlConverter.toHtml(rawMhtml, fallbackCharset, pageUrl)
+            val injected = injectReflowAndThemeCss(html)
+            return WebResourceResponse(
+                "text/html",
+                "UTF-8",
+                200,
+                "OK",
+                corsHeaders,
+                ByteArrayInputStream(injected.toByteArray(Charsets.UTF_8))
+            )
+        }
+
+        if (isHtml) {
             val rawHtml = ChmNative.nativeReadHtmlUtf8(handle, path)
             if (rawHtml == null) {
-                WebResourceResponse(
+                return WebResourceResponse(
                     "text/html",
                     "UTF-8",
                     404,
                     "Not Found",
                     corsHeaders,
-                    ByteArrayInputStream("<h3>Page not found: $path</h3>".toByteArray(Charsets.UTF_8))
-                )
-            } else {
-                val injected = injectReflowAndThemeCss(rawHtml)
-                WebResourceResponse(
-                    "text/html",
-                    "UTF-8",
-                    200,
-                    "OK",
-                    corsHeaders,
-                    ByteArrayInputStream(injected.toByteArray(Charsets.UTF_8))
+                    ByteArrayInputStream("<h3>Page not found: ${path}</h3>".toByteArray(Charsets.UTF_8))
                 )
             }
-        } else {
-            val bytes = ChmNative.nativeReadFile(handle, path)
-            if (bytes == null) {
-                WebResourceResponse(
-                    "application/octet-stream",
-                    null,
-                    404,
-                    "Not Found",
-                    corsHeaders,
-                    ByteArrayInputStream(ByteArray(0))
-                )
-            } else {
-                val mime = guessMimeType(lower)
-                val enc = if (lower.endsWith(".js") ||
-                    lower.endsWith(".css") ||
-                    lower.endsWith(".svg") ||
-                    lower.endsWith(".xml") ||
-                    lower.endsWith(".json")
-                ) "UTF-8" else null
-                WebResourceResponse(mime, enc, 200, "OK", corsHeaders, ByteArrayInputStream(bytes))
-            }
+            val injected = injectReflowAndThemeCss(rawHtml)
+            return WebResourceResponse(
+                "text/html",
+                "UTF-8",
+                200,
+                "OK",
+                corsHeaders,
+                ByteArrayInputStream(injected.toByteArray(Charsets.UTF_8))
+            )
         }
+
+        val bytes = ChmNative.nativeReadFile(handle, path)
+            ?: return WebResourceResponse(
+                "application/octet-stream", null, 404, "Not Found", corsHeaders,
+                ByteArrayInputStream(ByteArray(0))
+            )
+
+        // The archive's text resources use the CHM's declared code page. The
+        // old path served raw legacy bytes while labelling them UTF-8, which
+        // causes script/CSS parse errors and can prevent embedded behavior.
+        val responseBytes = if (isTextAsset) {
+            ChmNative.nativeReadHtmlUtf8(handle, path)?.toByteArray(Charsets.UTF_8) ?: bytes
+        } else {
+            bytes
+        }
+        val mime = guessMimeType(lower)
+        val encoding = if (isTextAsset) "UTF-8" else null
+        return WebResourceResponse(mime, encoding, 200, "OK", corsHeaders, ByteArrayInputStream(responseBytes))
     }
 
     private fun injectReflowAndThemeCss(html: String): String {
@@ -726,7 +958,10 @@ class MainActivity : AppCompatActivity() {
     private fun guessMimeType(lowerPath: String): String {
         return when {
             lowerPath.endsWith(".css") -> "text/css"
-            lowerPath.endsWith(".js") -> "application/javascript"
+            lowerPath.endsWith(".js") || lowerPath.endsWith(".mjs") -> "text/javascript"
+            lowerPath.endsWith(".json") -> "application/json"
+            lowerPath.endsWith(".xml") -> "application/xml"
+            lowerPath.endsWith(".txt") -> "text/plain"
             lowerPath.endsWith(".png") -> "image/png"
             lowerPath.endsWith(".jpg") || lowerPath.endsWith(".jpeg") -> "image/jpeg"
             lowerPath.endsWith(".gif") -> "image/gif"
@@ -735,7 +970,15 @@ class MainActivity : AppCompatActivity() {
             lowerPath.endsWith(".bmp") -> "image/bmp"
             lowerPath.endsWith(".ico") -> "image/x-icon"
             lowerPath.endsWith(".woff2") -> "font/woff2"
+            lowerPath.endsWith(".woff") -> "font/woff"
             lowerPath.endsWith(".ttf") -> "font/ttf"
+            lowerPath.endsWith(".otf") -> "font/otf"
+            lowerPath.endsWith(".mp3") -> "audio/mpeg"
+            lowerPath.endsWith(".ogg") -> "audio/ogg"
+            lowerPath.endsWith(".wav") -> "audio/wav"
+            lowerPath.endsWith(".mp4") -> "video/mp4"
+            lowerPath.endsWith(".webm") -> "video/webm"
+            lowerPath.endsWith(".pdf") -> "application/pdf"
             else -> "application/octet-stream"
         }
     }
@@ -773,7 +1016,9 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val defaultTitle = webView.title?.takeIf { it.isNotBlank() }
-            ?: tocList.firstOrNull { it.path.equals(currentPagePath, true) }?.title
+            ?: tocList.firstOrNull {
+                normalizeBookPath(it.path).equals(normalizeBookPath(currentPagePath), true)
+            }?.title
             ?: currentPagePath.substringAfterLast('/')
 
         val input = EditText(this).apply {
@@ -902,7 +1147,9 @@ class MainActivity : AppCompatActivity() {
     private fun navigateTocStep(delta: Int) {
         val validPages = tocList.filter { it.path.isNotBlank() }
         if (validPages.isEmpty()) return
-        val idx = validPages.indexOfFirst { it.path.equals(currentPagePath, ignoreCase = true) }
+        val idx = validPages.indexOfFirst {
+            normalizeBookPath(it.path).equals(normalizeBookPath(currentPagePath), ignoreCase = true)
+        }
         val nextIdx = if (idx < 0) 0 else (idx + delta).coerceIn(0, validPages.lastIndex)
         loadChmPage(validPages[nextIdx].path)
     }
@@ -1024,10 +1271,12 @@ class MainActivity : AppCompatActivity() {
             tvHeader.text = "Searching..."
             val whole = cbWholeWord.isChecked
             val h = chmHandle
+            val searchRequestHandle = h
             ioExecutor.execute {
-                val rawJson = ChmNative.nativeSearchJson(h, q, whole, 200)
                 val parsed = mutableListOf<SearchResultItem>()
+                var searchError: String? = null
                 try {
+                    val rawJson = ChmNative.nativeSearchJson(searchRequestHandle, q, whole, 200)
                     val arr = JSONArray(rawJson)
                     for (i in 0 until arr.length()) {
                         val o = arr.getJSONObject(i)
@@ -1039,13 +1288,15 @@ class MainActivity : AppCompatActivity() {
                             )
                         )
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    searchError = e.message ?: "Search failed"
                 }
                 runOnUiThread {
+                    if (isFinishing || isDestroyed || h != chmHandle) return@runOnUiThread
                     results.clear()
                     results.addAll(parsed)
                     resultAdapter.notifyDataSetChanged()
-                    tvHeader.text = "Search: ${parsed.size} found"
+                    tvHeader.text = searchError?.let { "Search error: $it" } ?: "Search: ${parsed.size} found"
                 }
             }
         }
@@ -1064,6 +1315,11 @@ class MainActivity : AppCompatActivity() {
         } else {
             super.onBackPressed()
         }
+    }
+
+    private fun normalizeBookPath(path: String): String {
+        val clean = path.trim().replace('\\', '/').substringBefore('#').substringBefore('?')
+        return if (clean.startsWith('/')) clean else "/$clean"
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()

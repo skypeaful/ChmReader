@@ -4,6 +4,10 @@
 
 ## Tính năng nổi bật
 - **Lõi Rust (`libchm_core.so`)**: Mở trực tiếp file `.chm` lớn (hàng trăm MB) qua ITSF/LZX on-demand, tự động nhận diện bảng mã & chuyển đổi sang UTF-8 chuẩn.
+- **MHTML trong CHM (`.mht/.mhtml`)**: Tách MIME multipart hoặc single-part, giải mã quoted-printable/base64, hiển thị HTML gốc và ánh xạ tài nguyên `Content-ID`/`Content-Location` (ảnh, CSS, JavaScript) cho WebView.
+- **JavaScript trong MHT**: Hỗ trợ script inline, script đính kèm theo MIME và tệp `.js/.mjs` riêng trong CHM; bật xử lý `alert`, `confirm`, `prompt` và ghi log console.
+- **Tìm kiếm MHT**: Lõi Rust trích xuất phần HTML gốc của `.mht/.mhtml` để đưa vào tìm kiếm toàn văn, thay vì chỉ quét `.htm/.html`.
+- **Sửa trạng thái tải vô hạn**: Theo dõi mỗi lần mở/tải trang, hủy callback cũ, ẩn tiến trình khi trang đã hiển thị hoặc gặp lỗi; có timeout dự phòng cho tài nguyên/script lỗi.
 - **Full Screen & Low Light Mode**: Ẩn thanh hệ thống, chế độ đọc ban đêm, giữ sáng màn hình, tùy chọn Fixed Table Layout Style, Desktop View, Disable JavaScript.
 - **Reflow Text + Pinch-to-Zoom 2 ngón**: Vuốt 2 ngón kéo ra để Zoom In, kéo lại để Zoom Out, tự động ngắt dòng (text reflow) gọn trong màn hình; có thêm nút Zoom In/Out trong menu và nút nổi tùy chọn.
 - **Bookmarks Marquee UTF-8**: Hiển thị đầy đủ tiêu đề tiếng Việt/UTF-8 theo dạng chạy vòng liên tục từ phải sang trái đến hết chữ rồi quay lại từ mép phải (`MarqueeTextView`), lưu kèm vị trí cuộn (`scrollY`).
