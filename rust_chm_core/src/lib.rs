@@ -37,6 +37,7 @@ struct ChmSession {
     chm: ChmFile,
     entries: Vec<String>,
     path_map: HashMap<String, String>,
+    lcid: u32,
     title: String,
     default_topic: String,
     toc: Vec<TocItem>,
@@ -111,9 +112,30 @@ fn detect_charset_label(bytes: &[u8]) -> Option<String> {
     None
 }
 
-fn decode_bytes_to_utf8(bytes: &[u8]) -> String {
+fn encoding_from_lcid(lcid: u32) -> &'static Encoding {
+    match lcid & 0xFFFF {
+        0x042A => encoding_rs::WINDOWS_1258, // Vietnamese
+        0x0804 => encoding_rs::GBK,          // Chinese Simplified
+        0x0404 => encoding_rs::BIG5,         // Chinese Traditional
+        0x0411 => encoding_rs::SHIFT_JIS,    // Japanese
+        0x0412 => encoding_rs::EUC_KR,       // Korean
+        0x0419 => encoding_rs::WINDOWS_1251, // Russian
+        0x041E => encoding_rs::WINDOWS_874,  // Thai
+        _ => encoding_rs::WINDOWS_1252,
+    }
+}
+
+fn decode_bytes_to_utf8_with_lcid(bytes: &[u8], lcid: u32) -> String {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let (cow, _, _) = encoding_rs::UTF_16LE.decode(&bytes[2..]);
+        return cow.into_owned();
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let (cow, _, _) = encoding_rs::UTF_16BE.decode(&bytes[2..]);
+        return cow.into_owned();
     }
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_owned();
@@ -124,11 +146,8 @@ fn decode_bytes_to_utf8(bytes: &[u8]) -> String {
             return cow.into_owned();
         }
     }
-    let (cow, _, had_errors) = encoding_rs::UTF_8.decode(bytes);
-    if !had_errors {
-        return cow.into_owned();
-    }
-    let (cow, _, _) = encoding_rs::WINDOWS_1252.decode(bytes);
+    let enc = encoding_from_lcid(lcid);
+    let (cow, _, _) = enc.decode(bytes);
     cow.into_owned()
 }
 
@@ -175,13 +194,17 @@ fn decode_html_entities(input: &str) -> String {
     out
 }
 
-fn parse_system_metadata(chm: &mut ChmFile) -> (Option<String>, Option<String>, Option<String>) {
+fn parse_system_metadata(
+    chm: &mut ChmFile,
+) -> (Option<String>, Option<String>, Option<String>, u32) {
     let mut title = None;
     let mut default_topic = None;
     let mut contents_file = None;
+    let mut lcid: u32 = 0x042A; // Default Windows-1258 (Vietnamese) if LCID missing
 
     if let Ok(data) = chm.read_path("/#SYSTEM") {
         if data.len() >= 4 {
+            // Pass 1: Read LCID (code 4) first
             let mut pos = 4;
             while pos + 4 <= data.len() {
                 let code = u16::from_le_bytes([data[pos], data[pos + 1]]);
@@ -190,13 +213,31 @@ fn parse_system_metadata(chm: &mut ChmFile) -> (Option<String>, Option<String>, 
                 if pos + len > data.len() {
                     break;
                 }
+                if code == 4 && len >= 4 {
+                    lcid = u32::from_le_bytes([
+                        data[pos],
+                        data[pos + 1],
+                        data[pos + 2],
+                        data[pos + 3],
+                    ]);
+                }
+                pos += len;
+            }
+
+            // Pass 2: Decode metadata strings with detected LCID
+            pos = 4;
+            while pos + 4 <= data.len() {
+                let code = u16::from_le_bytes([data[pos], data[pos + 1]]);
+                let len = u16::from_le_bytes([data[pos + 2], data[pos + 3]]) as usize;
+                pos += 4;
+                if pos + len > data.len() {
+                    break;
+                }
                 let raw = &data[pos..pos + len];
-                let trimmed = raw
-                    .iter()
-                    .take_while(|&&b| b != 0)
-                    .copied()
-                    .collect::<Vec<u8>>();
-                let text = decode_bytes_to_utf8(&trimmed).trim().to_string();
+                let trimmed: Vec<u8> = raw.iter().take_while(|&&b| b != 0).copied().collect();
+                let text = decode_bytes_to_utf8_with_lcid(&trimmed, lcid)
+                    .trim()
+                    .to_string();
                 if !text.is_empty() {
                     match code {
                         0 => contents_file = Some(normalize_path(&text)),
@@ -209,7 +250,7 @@ fn parse_system_metadata(chm: &mut ChmFile) -> (Option<String>, Option<String>, 
             }
         }
     }
-    (title, default_topic, contents_file)
+    (title, default_topic, contents_file, lcid)
 }
 
 fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {
@@ -435,7 +476,7 @@ pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeOpen(
         path_map.insert(e.to_ascii_lowercase(), e.clone());
     }
 
-    let (sys_title, sys_default, sys_hhc) = parse_system_metadata(&mut chm);
+    let (sys_title, sys_default, sys_hhc, lcid) = parse_system_metadata(&mut chm);
 
     let hhc_path = sys_hhc
         .and_then(|p| path_map.get(&p.to_ascii_lowercase()).cloned().or(Some(p)))
@@ -449,7 +490,7 @@ pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeOpen(
     let mut toc = Vec::new();
     if let Some(hp) = hhc_path {
         if let Ok(bytes) = chm.read_path(&hp) {
-            let text = decode_bytes_to_utf8(&bytes);
+            let text = decode_bytes_to_utf8_with_lcid(&bytes, lcid);
             toc = parse_hhc(&text);
         }
     }
@@ -509,6 +550,7 @@ pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeOpen(
         chm,
         entries,
         path_map,
+        lcid,
         title,
         default_topic,
         toc,
@@ -625,12 +667,13 @@ pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeReadHtmlUtf8(
 
     let html_opt = if let Ok(mut map) = SESSIONS.lock() {
         map.get_mut(&handle).and_then(|session| {
+            let lcid = session.lcid;
             let exact = resolve_entry_path(session, &path_str);
             session
                 .chm
                 .read_path(&exact)
                 .ok()
-                .map(|bytes| decode_bytes_to_utf8(&bytes))
+                .map(|bytes| decode_bytes_to_utf8_with_lcid(&bytes, lcid))
         })
     } else {
         None
@@ -672,6 +715,7 @@ pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeSearchJson(
     if !needle.is_empty() {
         if let Ok(mut map) = SESSIONS.lock() {
             if let Some(session) = map.get_mut(&handle) {
+                let lcid = session.lcid;
                 let html_paths: Vec<String> = session
                     .entries
                     .iter()
@@ -684,7 +728,7 @@ pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeSearchJson(
                         break;
                     }
                     if let Ok(bytes) = session.chm.read_path(&p) {
-                        let html = decode_bytes_to_utf8(&bytes);
+                        let html = decode_bytes_to_utf8_with_lcid(&bytes, lcid);
                         let plain = strip_html_to_text(&html);
                         let lower = plain.to_lowercase();
                         if let Some(pos) = find_match_byte_pos(&lower, &needle, is_whole) {
