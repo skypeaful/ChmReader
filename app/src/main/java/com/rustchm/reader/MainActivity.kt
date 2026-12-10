@@ -1,0 +1,1011 @@
+package com.rustchm.reader
+
+import android.annotation.SuppressLint
+import android.app.AlertDialog
+import android.content.Intent
+import android.graphics.Color
+import android.net.Uri
+import android.os.Bundle
+import android.provider.OpenableColumns
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.PopupMenu
+import android.widget.ProgressBar
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.util.Locale
+import java.util.concurrent.Executors
+
+data class TocEntry(val title: String, val path: String, val level: Int)
+data class SearchResultItem(val title: String, val path: String, val snippet: String)
+
+class MainActivity : AppCompatActivity() {
+
+    companion object {
+        const val EXTRA_FILE_PATH = "extra_file_path"
+        private const val VIRTUAL_HOST = "chm.local"
+        private const val VIRTUAL_BASE = "https://$VIRTUAL_HOST"
+    }
+
+    private lateinit var prefs: PrefsManager
+    private lateinit var bookmarkManager: BookmarkManager
+    private lateinit var webView: WebView
+    private lateinit var topBar: LinearLayout
+    private lateinit var zoomOverlay: LinearLayout
+    private lateinit var tvZoomBadge: TextView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var inPageSearchBar: LinearLayout
+    private lateinit var etInPageQuery: EditText
+
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+
+    private var chmHandle: Long = -1L
+    private var currentFilePath: String = ""
+    private var currentBookTitle: String = "CHM Reader"
+    private var defaultTopicPath: String = ""
+    private var currentPagePath: String = ""
+    private var pendingScrollY: Int = -1
+    private var tocList: List<TocEntry> = emptyList()
+
+    private lateinit var scaleDetector: ScaleGestureDetector
+    private var isPinching = false
+    private var pinchAccumulatedZoom: Float = 110f
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        prefs = PrefsManager(this)
+        bookmarkManager = BookmarkManager(this)
+
+        buildUi()
+        applyPreferences()
+        handleIncomingIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        saveCurrentReadingPosition()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        saveCurrentReadingPosition()
+        closeCurrentChm()
+        ioExecutor.shutdownNow()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+    private fun buildUi() {
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.WHITE)
+        }
+
+        val mainCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        // Top Toolbar (matching CHM Reader X layout)
+        topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#E5E7EB"))
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            elevation = dp(3).toFloat()
+        }
+
+        fun iconBtn(resId: Int, desc: String, onClick: () -> Unit): ImageButton {
+            return ImageButton(this).apply {
+                setImageResource(resId)
+                contentDescription = desc
+                setBackgroundColor(Color.TRANSPARENT)
+                scaleType = android.widget.ImageView.ScaleType.CENTER_INSIDE
+                layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
+                setPadding(dp(6), dp(6), dp(6), dp(6))
+                setOnClickListener { onClick() }
+            }
+        }
+
+        topBar.addView(iconBtn(R.drawable.ic_chm_book, "File Browser") {
+            startActivity(Intent(this, FileBrowserActivity::class.java))
+        })
+        topBar.addView(iconBtn(R.drawable.ic_home, "Home") {
+            if (defaultTopicPath.isNotBlank()) loadChmPage(defaultTopicPath)
+        })
+        topBar.addView(iconBtn(R.drawable.ic_toc, "Table of Contents") {
+            showTocDialog()
+        })
+        topBar.addView(iconBtn(R.drawable.ic_next, "Next Page") {
+            navigateTocStep(1)
+        })
+        topBar.addView(iconBtn(R.drawable.ic_search, "Search") {
+            showSearchDialog()
+        })
+        topBar.addView(iconBtn(R.drawable.ic_settings, "Settings") {
+            SettingsDialog.show(this, prefs) {
+                applyPreferences()
+                if (currentPagePath.isNotBlank()) {
+                    loadChmPage(currentPagePath, webView.scrollY)
+                }
+            }
+        })
+        val btnMore = iconBtn(R.drawable.ic_more, "More") { }
+        btnMore.setOnClickListener { showOverflowMenu(btnMore) }
+        topBar.addView(btnMore)
+
+        mainCol.addView(topBar)
+
+        // In-page search bar (hidden by default)
+        inPageSearchBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#F1F5F9"))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            visibility = View.GONE
+        }
+        etInPageQuery = EditText(this).apply {
+            hint = "Find in page..."
+            textSize = 14f
+            isSingleLine = true
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    val q = s?.toString().orEmpty()
+                    if (q.isNotEmpty()) webView.findAllAsync(q) else webView.clearMatches()
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
+        }
+        val btnPrevMatch = Button(this).apply {
+            text = "▲"
+            minWidth = dp(40)
+            setOnClickListener { webView.findNext(false) }
+        }
+        val btnNextMatch = Button(this).apply {
+            text = "▼"
+            minWidth = dp(40)
+            setOnClickListener { webView.findNext(true) }
+        }
+        val btnCloseFind = Button(this).apply {
+            text = "✕"
+            minWidth = dp(40)
+            setOnClickListener {
+                webView.clearMatches()
+                inPageSearchBar.visibility = View.GONE
+            }
+        }
+        inPageSearchBar.addView(etInPageQuery)
+        inPageSearchBar.addView(btnPrevMatch)
+        inPageSearchBar.addView(btnNextMatch)
+        inPageSearchBar.addView(btnCloseFind)
+        mainCol.addView(inPageSearchBar)
+
+        // Loading indicator
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(3))
+            visibility = View.GONE
+        }
+        mainCol.addView(progressBar)
+
+        // WebView with 2-finger pinch-to-zoom reflow
+        webView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            settings.apply {
+                javaScriptEnabled = !prefs.disableJavascript
+                builtInZoomControls = false
+                displayZoomControls = false
+                setSupportZoom(false)
+                loadWithOverviewMode = prefs.useDesktopView
+                useWideViewPort = prefs.useDesktopView
+                layoutAlgorithm = WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
+                defaultTextEncodingName = "UTF-8"
+                textZoom = prefs.textZoom
+            }
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val uri = request?.url ?: return null
+                    if (uri.host != VIRTUAL_HOST) return null
+                    val path = uri.path ?: return null
+                    return serveFromRust(path)
+                }
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val uri = request?.url ?: return false
+                    if (uri.host == VIRTUAL_HOST) {
+                        currentPagePath = uri.path ?: currentPagePath
+                        return false
+                    }
+                    if (uri.scheme == "http" || uri.scheme == "https") {
+                        try {
+                            startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        } catch (_: Exception) {
+                        }
+                        return true
+                    }
+                    return false
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    progressBar.visibility = View.GONE
+                    if (url != null && url.startsWith(VIRTUAL_BASE)) {
+                        val u = Uri.parse(url)
+                        u.path?.let { currentPagePath = it }
+                    }
+                    if (pendingScrollY >= 0) {
+                        val targetY = pendingScrollY
+                        pendingScrollY = -1
+                        view?.postDelayed({ view.scrollTo(0, targetY) }, 120L)
+                    }
+                }
+            }
+        }
+
+        // 2-Finger Pinch-to-Zoom with live Text Reflow
+        scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                isPinching = true
+                pinchAccumulatedZoom = prefs.textZoom.toFloat()
+                return true
+            }
+
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val factor = detector.scaleFactor
+                pinchAccumulatedZoom = (pinchAccumulatedZoom * factor).coerceIn(50f, 350f)
+                val newZoom = pinchAccumulatedZoom.toInt()
+                if (kotlin.math.abs(newZoom - webView.settings.textZoom) >= 3) {
+                    applyZoomLevel(newZoom)
+                }
+                return true
+            }
+
+            override fun onScaleEnd(detector: ScaleGestureDetector) {
+                isPinching = false
+                prefs.textZoom = webView.settings.textZoom
+            }
+        })
+
+        webView.setOnTouchListener { _, event ->
+            scaleDetector.onTouchEvent(event)
+            if (event.pointerCount >= 2 || isPinching) {
+                if (event.actionMasked == MotionEvent.ACTION_UP ||
+                    event.actionMasked == MotionEvent.ACTION_CANCEL
+                ) {
+                    isPinching = false
+                }
+                true
+            } else {
+                false
+            }
+        }
+
+        mainCol.addView(webView)
+        root.addView(mainCol)
+
+        // Floating Zoom Controls (togglable via Settings)
+        zoomOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#CC1E293B"))
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply {
+                setMargins(dp(12), dp(12), dp(12), dp(16))
+            }
+        }
+        val btnZoomOut = Button(this).apply {
+            text = "−"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.TRANSPARENT)
+            textSize = 18f
+            minWidth = dp(42)
+            setOnClickListener { stepZoom(-15) }
+        }
+        val btnZoomIn = Button(this).apply {
+            text = "+"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.TRANSPARENT)
+            textSize = 18f
+            minWidth = dp(42)
+            setOnClickListener { stepZoom(15) }
+        }
+        zoomOverlay.addView(btnZoomOut)
+        zoomOverlay.addView(btnZoomIn)
+        root.addView(zoomOverlay)
+
+        // Center Zoom % Badge
+        tvZoomBadge = TextView(this).apply {
+            setBackgroundColor(Color.parseColor("#CC0F172A"))
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+        root.addView(tvZoomBadge)
+
+        setContentView(root)
+    }
+
+    private fun applyZoomLevel(newZoom: Int) {
+        val clamped = newZoom.coerceIn(50, 350)
+        webView.settings.textZoom = clamped
+        prefs.textZoom = clamped
+        tvZoomBadge.text = "$clamped%"
+        tvZoomBadge.visibility = View.VISIBLE
+        tvZoomBadge.removeCallbacks(hideBadgeRunnable)
+        tvZoomBadge.postDelayed(hideBadgeRunnable, 900L)
+    }
+
+    private val hideBadgeRunnable = Runnable {
+        tvZoomBadge.visibility = View.GONE
+    }
+
+    private fun stepZoom(delta: Int) {
+        applyZoomLevel(webView.settings.textZoom + delta)
+    }
+
+    private fun applyPreferences() {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (prefs.fullScreen) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+
+        if (prefs.keepScreenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+
+        zoomOverlay.visibility = if (prefs.hideZoomButtons) View.GONE else View.VISIBLE
+
+        webView.settings.apply {
+            javaScriptEnabled = !prefs.disableJavascript
+            useWideViewPort = prefs.useDesktopView
+            loadWithOverviewMode = prefs.useDesktopView
+            textZoom = prefs.textZoom
+        }
+
+        if (prefs.lowLightMode) {
+            topBar.setBackgroundColor(Color.parseColor("#1E293B"))
+            webView.setBackgroundColor(Color.parseColor("#121212"))
+        } else {
+            topBar.setBackgroundColor(Color.parseColor("#E5E7EB"))
+            webView.setBackgroundColor(Color.WHITE)
+        }
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+
+        val directPath = intent.getStringExtra(EXTRA_FILE_PATH)
+        if (!directPath.isNullOrBlank()) {
+            openChmFile(directPath)
+            return
+        }
+
+        val uri = intent.data ?: return
+        if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+            openChmFile(uri.path!!)
+            return
+        }
+
+        if (uri.scheme == "content") {
+            progressBar.visibility = View.VISIBLE
+            ioExecutor.execute {
+                val localFile = copyUriToCache(uri)
+                runOnUiThread {
+                    if (localFile != null) {
+                        openChmFile(localFile.absolutePath)
+                    } else {
+                        progressBar.visibility = View.GONE
+                        Toast.makeText(this, "Cannot open CHM URI", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun copyUriToCache(uri: Uri): File? {
+        return try {
+            var fileName = "document_${uri.toString().hashCode()}.chm"
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val name = cursor.getString(0)
+                        if (!name.isNullOrBlank()) fileName = name
+                    }
+                }
+            val cacheFile = File(cacheDir, fileName)
+            contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(cacheFile).use { output ->
+                    val buf = ByteArray(256 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        output.write(buf, 0, read)
+                    }
+                }
+            }
+            cacheFile
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun openChmFile(path: String) {
+        progressBar.visibility = View.VISIBLE
+        ioExecutor.execute {
+            closeCurrentChm()
+            val handle = ChmNative.nativeOpen(path)
+            if (handle <= 0L) {
+                runOnUiThread {
+                    progressBar.visibility = View.GONE
+                    Toast.makeText(this, "Failed to parse CHM file", Toast.LENGTH_LONG).show()
+                }
+                return@execute
+            }
+
+            val infoJson = JSONObject(ChmNative.nativeGetInfoJson(handle))
+            val title = infoJson.optString("title", File(path).name)
+            val defTopic = infoJson.optString("defaultTopic", "")
+
+            val tocArr = JSONArray(ChmNative.nativeGetTocJson(handle))
+            val parsedToc = mutableListOf<TocEntry>()
+            for (i in 0 until tocArr.length()) {
+                val o = tocArr.getJSONObject(i)
+                parsedToc.add(
+                    TocEntry(
+                        title = o.optString("title", ""),
+                        path = o.optString("path", ""),
+                        level = o.optInt("level", 0)
+                    )
+                )
+            }
+
+            chmHandle = handle
+            currentFilePath = path
+            currentBookTitle = title
+            defaultTopicPath = defTopic
+            tocList = parsedToc
+
+            val lastPos = prefs.getLastPosition(path)
+            val startPage = lastPos?.first?.takeIf { it.isNotBlank() } ?: defTopic
+            val startScroll = lastPos?.second ?: 0
+
+            runOnUiThread {
+                this.title = title
+                if (startPage.isNotBlank()) {
+                    loadChmPage(startPage, startScroll)
+                } else {
+                    progressBar.visibility = View.GONE
+                    Toast.makeText(this, "No HTML pages found in CHM", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun closeCurrentChm() {
+        val h = chmHandle
+        if (h > 0L) {
+            chmHandle = -1L
+            ChmNative.nativeClose(h)
+        }
+    }
+
+    private fun loadChmPage(path: String, scrollY: Int = 0) {
+        val norm = if (path.startsWith("/")) path else "/$path"
+        currentPagePath = norm
+        pendingScrollY = scrollY
+        progressBar.visibility = View.VISIBLE
+        webView.loadUrl("$VIRTUAL_BASE$norm")
+    }
+
+    private fun saveCurrentReadingPosition() {
+        if (currentFilePath.isNotBlank() && currentPagePath.isNotBlank()) {
+            prefs.saveRecentFile(
+                path = currentFilePath,
+                name = File(currentFilePath).name,
+                lastPage = currentPagePath,
+                lastScrollY = webView.scrollY
+            )
+        }
+    }
+
+    private fun serveFromRust(path: String): WebResourceResponse? {
+        val handle = chmHandle
+        if (handle <= 0L) return null
+
+        val lower = path.lowercase(Locale.ROOT)
+        val isHtml = lower.endsWith(".htm") || lower.endsWith(".html") || lower.endsWith(".xhtml")
+
+        return if (isHtml) {
+            val rawHtml = ChmNative.nativeReadHtmlUtf8(handle, path) ?: return null
+            val injected = injectReflowAndThemeCss(rawHtml)
+            WebResourceResponse(
+                "text/html",
+                "UTF-8",
+                ByteArrayInputStream(injected.toByteArray(Charsets.UTF_8))
+            )
+        } else {
+            val bytes = ChmNative.nativeReadFile(handle, path) ?: return null
+            val mime = guessMimeType(lower)
+            WebResourceResponse(mime, null, ByteArrayInputStream(bytes))
+        }
+    }
+
+    private fun injectReflowAndThemeCss(html: String): String {
+        val sb = StringBuilder()
+        sb.append("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">")
+        sb.append("<style id=\"rust-chm-style\">")
+        if (!prefs.useDesktopView) {
+            sb.append(
+                """
+                html, body {
+                    max-width: 100vw !important;
+                    overflow-x: hidden !important;
+                    word-wrap: break-word !important;
+                    overflow-wrap: break-word !important;
+                    box-sizing: border-box !important;
+                    padding: 6px 10px !important;
+                    margin: 0 !important;
+                    line-height: 1.55 !important;
+                }
+                img, svg, video, iframe {
+                    max-width: 100% !important;
+                    height: auto !important;
+                }
+                pre, code {
+                    white-space: pre-wrap !important;
+                    word-break: break-word !important;
+                    max-width: 100% !important;
+                }
+                """.trimIndent()
+            )
+        }
+        if (prefs.useFixedTableLayout && !prefs.useDesktopView) {
+            sb.append(
+                """
+                table {
+                    table-layout: fixed !important;
+                    width: 100% !important;
+                    max-width: 100% !important;
+                }
+                td, th {
+                    word-wrap: break-word !important;
+                    overflow-wrap: break-word !important;
+                }
+                """.trimIndent()
+            )
+        }
+        if (prefs.lowLightMode) {
+            sb.append(
+                """
+                html, body, div, p, span, td, th, li, blockquote {
+                    background-color: #121212 !important;
+                    color: #E2E8F0 !important;
+                }
+                a { color: #38BDF8 !important; }
+                h1, h2, h3, h4, h5, h6 { color: #F8FAFC !important; }
+                pre, code { background-color: #1E293B !important; color: #E2E8F0 !important; }
+                """.trimIndent()
+            )
+        }
+        sb.append("</style>")
+
+        val headIdx = html.indexOf("<head>", ignoreCase = true)
+        return if (headIdx >= 0) {
+            html.substring(0, headIdx + 6) + sb.toString() + html.substring(headIdx + 6)
+        } else {
+            sb.toString() + html
+        }
+    }
+
+    private fun guessMimeType(lowerPath: String): String {
+        return when {
+            lowerPath.endsWith(".css") -> "text/css"
+            lowerPath.endsWith(".js") -> "application/javascript"
+            lowerPath.endsWith(".png") -> "image/png"
+            lowerPath.endsWith(".jpg") || lowerPath.endsWith(".jpeg") -> "image/jpeg"
+            lowerPath.endsWith(".gif") -> "image/gif"
+            lowerPath.endsWith(".svg") -> "image/svg+xml"
+            lowerPath.endsWith(".webp") -> "image/webp"
+            lowerPath.endsWith(".bmp") -> "image/bmp"
+            lowerPath.endsWith(".ico") -> "image/x-icon"
+            lowerPath.endsWith(".woff2") -> "font/woff2"
+            lowerPath.endsWith(".ttf") -> "font/ttf"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun showOverflowMenu(anchor: View) {
+        val popup = PopupMenu(this, anchor)
+        popup.menu.add(0, 1, 0, "Add Bookmark")
+        popup.menu.add(0, 2, 1, "Bookmarks")
+        popup.menu.add(0, 3, 2, "Forward").isEnabled = webView.canGoForward()
+        popup.menu.add(0, 4, 3, "Back").isEnabled = webView.canGoBack()
+        popup.menu.add(0, 5, 4, "Zoom Out")
+        popup.menu.add(0, 6, 5, "Zoom In")
+        popup.menu.add(0, 7, 6, "Previous TOC Page")
+        popup.menu.add(0, 8, 7, "Open Another CHM")
+
+        popup.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> addCurrentBookmark()
+                2 -> showBookmarksDialog()
+                3 -> if (webView.canGoForward()) webView.goForward()
+                4 -> if (webView.canGoBack()) webView.goBack()
+                5 -> stepZoom(-15)
+                6 -> stepZoom(15)
+                7 -> navigateTocStep(-1)
+                8 -> startActivity(Intent(this, FileBrowserActivity::class.java))
+            }
+            true
+        }
+        popup.show()
+    }
+
+    private fun addCurrentBookmark() {
+        if (currentFilePath.isBlank() || currentPagePath.isBlank()) {
+            Toast.makeText(this, "No CHM page open", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val defaultTitle = webView.title?.takeIf { it.isNotBlank() }
+            ?: tocList.firstOrNull { it.path.equals(currentPagePath, true) }?.title
+            ?: currentPagePath.substringAfterLast('/')
+
+        val input = EditText(this).apply {
+            setText(defaultTitle)
+            setSelection(defaultTitle.length)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Add Bookmark")
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                val title = input.text.toString().trim().ifBlank { defaultTitle }
+                bookmarkManager.addBookmark(currentFilePath, title, currentPagePath, webView.scrollY)
+                Toast.makeText(this, "Bookmark saved", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /**
+     * Displays Bookmarks with continuous UTF-8 left-to-right marquee spinner scrolling
+     * so long titles are always fully readable.
+     */
+    private fun showBookmarksDialog() {
+        if (currentFilePath.isBlank()) return
+        val bookmarks = bookmarkManager.getBookmarks(currentFilePath).toMutableList()
+        if (bookmarks.isEmpty()) {
+            Toast.makeText(this, "No bookmarks yet. Tap 'Add Bookmark' first.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        lateinit var dialog: AlertDialog
+
+        val listView = ListView(this).apply {
+            dividerHeight = 1
+        }
+
+        val adapter = object : ArrayAdapter<BookmarkItem>(this, 0, bookmarks) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val item = bookmarks[position]
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(14), dp(10), dp(8), dp(10))
+                }
+
+                val textCol = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+
+                val marqueeTitle = MarqueeTextView(context).apply {
+                    text = item.title
+                    textSizeSp = 15.5f
+                    isBold = true
+                    textColor = Color.parseColor("#0F172A")
+                    alwaysScroll = true
+                    speedDpPerSec = 42f
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                }
+
+                val tvSub = TextView(context).apply {
+                    text = item.pagePath
+                    setTextColor(Color.parseColor("#15803D"))
+                    textSize = 12f
+                    isSingleLine = true
+                }
+
+                textCol.addView(marqueeTitle)
+                textCol.addView(tvSub)
+
+                val btnDel = ImageButton(context).apply {
+                    setImageResource(R.drawable.ic_delete)
+                    setBackgroundColor(Color.TRANSPARENT)
+                    layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+                    setOnClickListener {
+                        bookmarkManager.removeBookmark(currentFilePath, item.id)
+                        bookmarks.removeAt(position)
+                        notifyDataSetChanged()
+                        if (bookmarks.isEmpty()) dialog.dismiss()
+                    }
+                }
+
+                row.addView(textCol)
+                row.addView(btnDel)
+                row.setOnClickListener {
+                    dialog.dismiss()
+                    loadChmPage(item.pagePath, item.scrollY)
+                }
+                return row
+            }
+        }
+
+        listView.adapter = adapter
+
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Bookmarks (${bookmarks.size})")
+            .setView(listView)
+            .setPositiveButton("Add Current") { _, _ -> addCurrentBookmark() }
+            .setNegativeButton("Close", null)
+            .create()
+        dialog.show()
+    }
+
+    private fun showTocDialog() {
+        if (tocList.isEmpty()) {
+            Toast.makeText(this, "No Table of Contents", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = tocList.map { item ->
+            val indent = "    ".repeat(item.level.coerceAtMost(5))
+            "$indent${item.title}"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle(currentBookTitle)
+            .setItems(labels) { _, which ->
+                val target = tocList[which]
+                if (target.path.isNotBlank()) {
+                    loadChmPage(target.path)
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun navigateTocStep(delta: Int) {
+        val validPages = tocList.filter { it.path.isNotBlank() }
+        if (validPages.isEmpty()) return
+        val idx = validPages.indexOfFirst { it.path.equals(currentPagePath, ignoreCase = true) }
+        val nextIdx = if (idx < 0) 0 else (idx + delta).coerceIn(0, validPages.lastIndex)
+        loadChmPage(validPages[nextIdx].path)
+    }
+
+    private fun showSearchDialog() {
+        if (chmHandle <= 0L) return
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+
+        val tvHeader = TextView(this).apply {
+            text = "Search CHM"
+            setTextColor(Color.parseColor("#0284C7"))
+            textSize = 18f
+            setPadding(0, 0, 0, dp(8))
+        }
+        container.addView(tvHeader)
+
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val etQuery = EditText(this).apply {
+            hint = "Enter keyword..."
+            isSingleLine = true
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnClear = Button(this).apply {
+            text = "✕"
+            minWidth = dp(40)
+            setOnClickListener { etQuery.setText("") }
+        }
+        val btnGo = Button(this).apply {
+            text = "Search"
+            isAllCaps = false
+        }
+        inputRow.addView(etQuery)
+        inputRow.addView(btnClear)
+        inputRow.addView(btnGo)
+        container.addView(inputRow)
+
+        val optRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(6))
+        }
+        val cbWholeWord = CheckBox(this).apply { text = "Whole Word" }
+        val cbInPage = CheckBox(this).apply { text = "Search in Page" }
+        optRow.addView(cbWholeWord)
+        optRow.addView(cbInPage)
+        container.addView(optRow)
+
+        val results = mutableListOf<SearchResultItem>()
+        val listView = ListView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(340)
+            )
+        }
+
+        lateinit var dialog: AlertDialog
+
+        val resultAdapter = object : ArrayAdapter<SearchResultItem>(this, 0, results) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val hit = results[position]
+                val col = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(6), dp(8), dp(6), dp(8))
+                }
+                val tvTitle = TextView(context).apply {
+                    text = hit.title
+                    setTextColor(Color.parseColor("#0F172A"))
+                    textSize = 15.5f
+                }
+                val tvPath = TextView(context).apply {
+                    text = hit.path.trimStart('/')
+                    setTextColor(Color.parseColor("#16A34A"))
+                    textSize = 12.5f
+                }
+                val tvSnip = TextView(context).apply {
+                    text = hit.snippet
+                    setTextColor(Color.parseColor("#64748B"))
+                    textSize = 12f
+                    maxLines = 2
+                }
+                col.addView(tvTitle)
+                col.addView(tvPath)
+                col.addView(tvSnip)
+                return col
+            }
+        }
+        listView.adapter = resultAdapter
+        container.addView(listView)
+
+        listView.setOnItemClickListener { _, _, position, _ ->
+            val hit = results[position]
+            val q = etQuery.text.toString().trim()
+            dialog.dismiss()
+            loadChmPage(hit.path)
+            if (q.isNotEmpty()) {
+                webView.postDelayed({ webView.findAllAsync(q) }, 350L)
+            }
+        }
+
+        btnGo.setOnClickListener {
+            val q = etQuery.text.toString().trim()
+            if (q.isEmpty()) return@setOnClickListener
+
+            if (cbInPage.isChecked) {
+                dialog.dismiss()
+                inPageSearchBar.visibility = View.VISIBLE
+                etInPageQuery.setText(q)
+                webView.findAllAsync(q)
+                return@setOnClickListener
+            }
+
+            tvHeader.text = "Searching..."
+            val whole = cbWholeWord.isChecked
+            val h = chmHandle
+            ioExecutor.execute {
+                val rawJson = ChmNative.nativeSearchJson(h, q, whole, 200)
+                val parsed = mutableListOf<SearchResultItem>()
+                try {
+                    val arr = JSONArray(rawJson)
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        parsed.add(
+                            SearchResultItem(
+                                title = o.optString("title", ""),
+                                path = o.optString("path", ""),
+                                snippet = o.optString("snippet", "")
+                            )
+                        )
+                    }
+                } catch (_: Exception) {
+                }
+                runOnUiThread {
+                    results.clear()
+                    results.addAll(parsed)
+                    resultAdapter.notifyDataSetChanged()
+                    tvHeader.text = "Search: ${parsed.size} found"
+                }
+            }
+        }
+
+        dialog = AlertDialog.Builder(this)
+            .setView(container)
+            .setNegativeButton("Close", null)
+            .create()
+        dialog.show()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (webView.canGoBack()) {
+            webView.goBack()
+        } else {
+            super.onBackPressed()
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+}

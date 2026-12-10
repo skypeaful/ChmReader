@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.RustCHMReader" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">#1E293B</item>
+        <item name="colorPrimaryVariant">#0F172A</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">#0284C7</item>
+        <item name="android:statusBarColor">#1E293B</item>
+    </style>
+</resources>

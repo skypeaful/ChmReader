@@ -1,0 +1,91 @@
+name: Build Rust CHM Reader APK (arm64-v8a)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-arm64-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK r26d
+        run: |
+          sdkmanager --install "ndk;26.3.11579264" "platforms;android-34" "build-tools;34.0.0"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
+
+      - name: Set up Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry & build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust_chm_core/target
+          key: ${{ runner.os }}-cargo-arm64-${{ hashFiles('rust_chm_core/Cargo.toml') }}
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build Rust native core (arm64-v8a)
+        working-directory: rust_chm_core
+        run: |
+          cargo ndk -t arm64-v8a -p 24 -o ../app/src/main/jniLibs build --release
+          ls -lh ../app/src/main/jniLibs/arm64-v8a/libchm_core.so
+
+      - name: Generate signing keystore (if not provided via Secrets)
+        run: |
+          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > release.keystore
+          else
+            keytool -genkey -v -keystore release.keystore \
+              -alias chmreader -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass chmreader123 -keypass chmreader123 \
+              -dname "CN=RustCHMReader, OU=Mobile, O=OpenSource, L=VN, S=VN, C=VN"
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build signed Release APK (arm64-v8a)
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/release.keystore
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || 'chmreader123' }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'chmreader' }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'chmreader123' }}
+        run: gradle assembleRelease --no-daemon
+
+      - name: Rename APK artifact
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/RustCHMReader-arm64-v8a.apk
+          ls -lh dist/RustCHMReader-arm64-v8a.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RustCHMReader-arm64-v8a-APK
+          path: dist/RustCHMReader-arm64-v8a.apk
+          retention-days: 30
