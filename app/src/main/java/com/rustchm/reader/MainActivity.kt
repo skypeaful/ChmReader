@@ -235,12 +235,18 @@ class MainActivity : AppCompatActivity() {
             )
             settings.apply {
                 javaScriptEnabled = !prefs.disableJavascript
+                domStorageEnabled = true
+                databaseEnabled = true
+                allowFileAccess = true
+                allowContentAccess = true
+                javaScriptCanOpenWindowsAutomatically = true
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 builtInZoomControls = false
                 displayZoomControls = false
                 setSupportZoom(false)
                 loadWithOverviewMode = prefs.useDesktopView
                 useWideViewPort = prefs.useDesktopView
-                layoutAlgorithm = WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
+                layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
                 defaultTextEncodingName = "UTF-8"
                 textZoom = prefs.textZoom
             }
@@ -582,6 +588,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun serveFromRust(path: String): WebResourceResponse {
+        val corsHeaders = mapOf("Access-Control-Allow-Origin" to "*")
         val handle = chmHandle
         if (handle <= 0L) {
             return WebResourceResponse(
@@ -589,7 +596,7 @@ class MainActivity : AppCompatActivity() {
                 "UTF-8",
                 404,
                 "Not Found",
-                emptyMap(),
+                corsHeaders,
                 ByteArrayInputStream(ByteArray(0))
             )
         }
@@ -605,7 +612,7 @@ class MainActivity : AppCompatActivity() {
                     "UTF-8",
                     404,
                     "Not Found",
-                    emptyMap(),
+                    corsHeaders,
                     ByteArrayInputStream("<h3>Page not found: $path</h3>".toByteArray(Charsets.UTF_8))
                 )
             } else {
@@ -613,6 +620,9 @@ class MainActivity : AppCompatActivity() {
                 WebResourceResponse(
                     "text/html",
                     "UTF-8",
+                    200,
+                    "OK",
+                    corsHeaders,
                     ByteArrayInputStream(injected.toByteArray(Charsets.UTF_8))
                 )
             }
@@ -624,12 +634,18 @@ class MainActivity : AppCompatActivity() {
                     null,
                     404,
                     "Not Found",
-                    emptyMap(),
+                    corsHeaders,
                     ByteArrayInputStream(ByteArray(0))
                 )
             } else {
                 val mime = guessMimeType(lower)
-                WebResourceResponse(mime, null, ByteArrayInputStream(bytes))
+                val enc = if (lower.endsWith(".js") ||
+                    lower.endsWith(".css") ||
+                    lower.endsWith(".svg") ||
+                    lower.endsWith(".xml") ||
+                    lower.endsWith(".json")
+                ) "UTF-8" else null
+                WebResourceResponse(mime, enc, 200, "OK", corsHeaders, ByteArrayInputStream(bytes))
             }
         }
     }
@@ -650,6 +666,7 @@ class MainActivity : AppCompatActivity() {
                     padding: 6px 10px !important;
                     margin: 0 !important;
                     line-height: 1.55 !important;
+                    -webkit-text-size-adjust: 100% !important;
                 }
                 img, svg, video, iframe {
                     max-width: 100% !important;
@@ -667,11 +684,14 @@ class MainActivity : AppCompatActivity() {
             sb.append(
                 """
                 table {
-                    table-layout: fixed !important;
+                    display: block !important;
                     width: 100% !important;
                     max-width: 100% !important;
+                    overflow-x: auto !important;
+                    border-collapse: collapse !important;
                 }
                 td, th {
+                    font-size: inherit !important;
                     word-wrap: break-word !important;
                     overflow-wrap: break-word !important;
                 }
@@ -693,9 +713,11 @@ class MainActivity : AppCompatActivity() {
         }
         sb.append("</style>")
 
-        val headIdx = html.indexOf("<head>", ignoreCase = true)
-        return if (headIdx >= 0) {
-            html.substring(0, headIdx + 6) + sb.toString() + html.substring(headIdx + 6)
+        val headRegex = Regex("<head\\b[^>]*>", RegexOption.IGNORE_CASE)
+        val match = headRegex.find(html)
+        return if (match != null) {
+            val insertPos = match.range.last + 1
+            html.substring(0, insertPos) + sb.toString() + html.substring(insertPos)
         } else {
             sb.toString() + html
         }
