@@ -36,6 +36,7 @@ struct SearchHit {
 struct ChmSession {
     chm: ChmFile,
     entries: Vec<String>,
+    path_map: HashMap<String, String>,
     title: String,
     default_topic: String,
     toc: Vec<TocItem>,
@@ -56,6 +57,14 @@ fn normalize_path(path: &str) -> String {
     } else {
         format!("/{}", decoded)
     }
+}
+
+fn resolve_entry_path(session: &ChmSession, raw_path: &str) -> String {
+    let norm = normalize_path(raw_path);
+    if let Some(exact) = session.path_map.get(&norm.to_ascii_lowercase()) {
+        return exact.clone();
+    }
+    norm
 }
 
 fn percent_decode(input: &str) -> String {
@@ -421,14 +430,21 @@ pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeOpen(
         Err(_) => Vec::new(),
     };
 
+    let mut path_map = HashMap::with_capacity(entries.len());
+    for e in &entries {
+        path_map.insert(e.to_ascii_lowercase(), e.clone());
+    }
+
     let (sys_title, sys_default, sys_hhc) = parse_system_metadata(&mut chm);
 
-    let hhc_path = sys_hhc.or_else(|| {
-        entries
-            .iter()
-            .find(|p| p.to_ascii_lowercase().ends_with(".hhc"))
-            .cloned()
-    });
+    let hhc_path = sys_hhc
+        .and_then(|p| path_map.get(&p.to_ascii_lowercase()).cloned().or(Some(p)))
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|p| p.to_ascii_lowercase().ends_with(".hhc"))
+                .cloned()
+        });
 
     let mut toc = Vec::new();
     if let Some(hp) = hhc_path {
@@ -461,6 +477,7 @@ pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeOpen(
     }
 
     let default_topic = sys_default
+        .and_then(|p| path_map.get(&p.to_ascii_lowercase()).cloned().or(Some(p)))
         .filter(|p| chm.read_path(p).is_ok())
         .or_else(|| {
             toc.iter()
@@ -491,6 +508,7 @@ pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeOpen(
     let session = ChmSession {
         chm,
         entries,
+        path_map,
         title,
         default_topic,
         toc,
@@ -574,11 +592,12 @@ pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeReadFile(
         Ok(s) => s.into(),
         Err(_) => return std::ptr::null_mut(),
     };
-    let norm = normalize_path(&path_str);
 
     let data_opt = if let Ok(mut map) = SESSIONS.lock() {
-        map.get_mut(&handle)
-            .and_then(|session| session.chm.read_path(&norm).ok())
+        map.get_mut(&handle).and_then(|session| {
+            let exact = resolve_entry_path(session, &path_str);
+            session.chm.read_path(&exact).ok()
+        })
     } else {
         None
     };
@@ -603,13 +622,13 @@ pub extern "system" fn Java_com_rustchm_reader_ChmNative_nativeReadHtmlUtf8(
         Ok(s) => s.into(),
         Err(_) => return std::ptr::null_mut(),
     };
-    let norm = normalize_path(&path_str);
 
     let html_opt = if let Ok(mut map) = SESSIONS.lock() {
         map.get_mut(&handle).and_then(|session| {
+            let exact = resolve_entry_path(session, &path_str);
             session
                 .chm
-                .read_path(&norm)
+                .read_path(&exact)
                 .ok()
                 .map(|bytes| decode_bytes_to_utf8(&bytes))
         })
