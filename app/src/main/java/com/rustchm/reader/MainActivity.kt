@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.text.Editable
 import android.text.TextWatcher
@@ -40,7 +41,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.util.Locale
 import java.util.concurrent.Executors
 
@@ -68,6 +68,7 @@ class MainActivity : AppCompatActivity() {
     private val ioExecutor = Executors.newSingleThreadExecutor()
 
     private var chmHandle: Long = -1L
+    private var currentPfd: ParcelFileDescriptor? = null
     private var currentFilePath: String = ""
     private var currentBookTitle: String = "CHM Reader"
     private var defaultTopicPath: String = ""
@@ -121,7 +122,7 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Top Toolbar (matching CHM Reader X layout)
+        // Top Toolbar
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -171,7 +172,7 @@ class MainActivity : AppCompatActivity() {
 
         mainCol.addView(topBar)
 
-        // In-page search bar (hidden by default)
+        // In-page search bar
         inPageSearchBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -225,7 +226,7 @@ class MainActivity : AppCompatActivity() {
         }
         mainCol.addView(progressBar)
 
-        // WebView with 2-finger pinch-to-zoom reflow
+        // WebView
         webView = WebView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -250,7 +251,7 @@ class MainActivity : AppCompatActivity() {
                 ): WebResourceResponse? {
                     val uri = request?.url ?: return null
                     if (uri.host != VIRTUAL_HOST) return null
-                    val path = uri.path ?: return null
+                    val path = uri.path ?: "/"
                     return serveFromRust(path)
                 }
 
@@ -330,7 +331,7 @@ class MainActivity : AppCompatActivity() {
         mainCol.addView(webView)
         root.addView(mainCol)
 
-        // Floating Zoom Controls (togglable via Settings)
+        // Floating Zoom Controls
         zoomOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -439,106 +440,110 @@ class MainActivity : AppCompatActivity() {
 
         val directPath = intent.getStringExtra(EXTRA_FILE_PATH)
         if (!directPath.isNullOrBlank()) {
-            openChmFile(directPath)
+            openChmFile(directPath, File(directPath).name, null)
             return
         }
 
         val uri = intent.data ?: return
         if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
-            openChmFile(uri.path!!)
+            openChmFile(uri.path!!, File(uri.path!!).name, null)
             return
         }
 
         if (uri.scheme == "content") {
             progressBar.visibility = View.VISIBLE
-            ioExecutor.execute {
-                val localFile = copyUriToCache(uri)
-                runOnUiThread {
-                    if (localFile != null) {
-                        openChmFile(localFile.absolutePath)
-                    } else {
-                        progressBar.visibility = View.GONE
-                        Toast.makeText(this, "Cannot open CHM URI", Toast.LENGTH_LONG).show()
-                    }
+            try {
+                val pfd = contentResolver.openFileDescriptor(uri, "r")
+                if (pfd == null) {
+                    progressBar.visibility = View.GONE
+                    Toast.makeText(this, "Không mở được file CHM từ URI", Toast.LENGTH_LONG).show()
+                    return
                 }
+                val displayName = getUriDisplayName(uri)
+                val fdPath = "/proc/self/fd/${pfd.fd}"
+                openChmFile(fdPath, displayName, pfd, persistKey = uri.toString())
+            } catch (e: Exception) {
+                progressBar.visibility = View.GONE
+                Toast.makeText(this, "Lỗi mở URI: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }
     }
 
-    private fun copyUriToCache(uri: Uri): File? {
-        return try {
-            var fileName = "document_${uri.toString().hashCode()}.chm"
+    private fun getUriDisplayName(uri: Uri): String {
+        try {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                 ?.use { cursor ->
                     if (cursor.moveToFirst()) {
                         val name = cursor.getString(0)
-                        if (!name.isNullOrBlank()) fileName = name
+                        if (!name.isNullOrBlank()) return name
                     }
                 }
-            val cacheFile = File(cacheDir, fileName)
-            contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(cacheFile).use { output ->
-                    val buf = ByteArray(256 * 1024)
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read <= 0) break
-                        output.write(buf, 0, read)
-                    }
-                }
-            }
-            cacheFile
         } catch (_: Exception) {
-            null
         }
+        return uri.lastPathSegment?.substringAfterLast('/') ?: "document.chm"
     }
 
-    private fun openChmFile(path: String) {
+    private fun openChmFile(
+        nativePath: String,
+        displayName: String,
+        pfd: ParcelFileDescriptor?,
+        persistKey: String = nativePath
+    ) {
         progressBar.visibility = View.VISIBLE
         ioExecutor.execute {
-            closeCurrentChm()
-            val handle = ChmNative.nativeOpen(path)
-            if (handle <= 0L) {
+            try {
+                closeCurrentChm()
+                currentPfd = pfd
+
+                val handle = ChmNative.nativeOpen(nativePath)
+                if (handle <= 0L) {
+                    runOnUiThread {
+                        progressBar.visibility = View.GONE
+                        Toast.makeText(this, "Không đọc được file CHM: $displayName", Toast.LENGTH_LONG).show()
+                    }
+                    return@execute
+                }
+
+                val infoJson = JSONObject(ChmNative.nativeGetInfoJson(handle))
+                val title = infoJson.optString("title", displayName).ifBlank { displayName }
+                val defTopic = infoJson.optString("defaultTopic", "")
+
+                val tocArr = JSONArray(ChmNative.nativeGetTocJson(handle))
+                val parsedToc = mutableListOf<TocEntry>()
+                for (i in 0 until tocArr.length()) {
+                    val o = tocArr.getJSONObject(i)
+                    parsedToc.add(
+                        TocEntry(
+                            title = o.optString("title", ""),
+                            path = o.optString("path", ""),
+                            level = o.optInt("level", 0)
+                        )
+                    )
+                }
+
+                chmHandle = handle
+                currentFilePath = persistKey
+                currentBookTitle = title
+                defaultTopicPath = defTopic
+                tocList = parsedToc
+
+                val lastPos = prefs.getLastPosition(persistKey)
+                val startPage = lastPos?.first?.takeIf { it.isNotBlank() } ?: defTopic
+                val startScroll = lastPos?.second ?: 0
+
+                runOnUiThread {
+                    this.title = title
+                    if (startPage.isNotBlank()) {
+                        loadChmPage(startPage, startScroll)
+                    } else {
+                        progressBar.visibility = View.GONE
+                        Toast.makeText(this, "CHM không có trang HTML nào", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (e: Throwable) {
                 runOnUiThread {
                     progressBar.visibility = View.GONE
-                    Toast.makeText(this, "Failed to parse CHM file", Toast.LENGTH_LONG).show()
-                }
-                return@execute
-            }
-
-            val infoJson = JSONObject(ChmNative.nativeGetInfoJson(handle))
-            val title = infoJson.optString("title", File(path).name)
-            val defTopic = infoJson.optString("defaultTopic", "")
-
-            val tocArr = JSONArray(ChmNative.nativeGetTocJson(handle))
-            val parsedToc = mutableListOf<TocEntry>()
-            for (i in 0 until tocArr.length()) {
-                val o = tocArr.getJSONObject(i)
-                parsedToc.add(
-                    TocEntry(
-                        title = o.optString("title", ""),
-                        path = o.optString("path", ""),
-                        level = o.optInt("level", 0)
-                    )
-                )
-            }
-
-            chmHandle = handle
-            currentFilePath = path
-            currentBookTitle = title
-            defaultTopicPath = defTopic
-            tocList = parsedToc
-
-            val lastPos = prefs.getLastPosition(path)
-            val startPage = lastPos?.first?.takeIf { it.isNotBlank() } ?: defTopic
-            val startScroll = lastPos?.second ?: 0
-
-            runOnUiThread {
-                this.title = title
-                if (startPage.isNotBlank()) {
-                    loadChmPage(startPage, startScroll)
-                } else {
-                    progressBar.visibility = View.GONE
-                    Toast.makeText(this, "No HTML pages found in CHM", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Lỗi đọc CHM: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -550,6 +555,11 @@ class MainActivity : AppCompatActivity() {
             chmHandle = -1L
             ChmNative.nativeClose(h)
         }
+        try {
+            currentPfd?.close()
+        } catch (_: Exception) {
+        }
+        currentPfd = null
     }
 
     private fun loadChmPage(path: String, scrollY: Int = 0) {
@@ -564,32 +574,63 @@ class MainActivity : AppCompatActivity() {
         if (currentFilePath.isNotBlank() && currentPagePath.isNotBlank()) {
             prefs.saveRecentFile(
                 path = currentFilePath,
-                name = File(currentFilePath).name,
+                name = currentBookTitle.ifBlank { File(currentFilePath).name },
                 lastPage = currentPagePath,
                 lastScrollY = webView.scrollY
             )
         }
     }
 
-    private fun serveFromRust(path: String): WebResourceResponse? {
+    private fun serveFromRust(path: String): WebResourceResponse {
         val handle = chmHandle
-        if (handle <= 0L) return null
+        if (handle <= 0L) {
+            return WebResourceResponse(
+                "text/plain",
+                "UTF-8",
+                404,
+                "Not Found",
+                emptyMap(),
+                ByteArrayInputStream(ByteArray(0))
+            )
+        }
 
         val lower = path.lowercase(Locale.ROOT)
         val isHtml = lower.endsWith(".htm") || lower.endsWith(".html") || lower.endsWith(".xhtml")
 
         return if (isHtml) {
-            val rawHtml = ChmNative.nativeReadHtmlUtf8(handle, path) ?: return null
-            val injected = injectReflowAndThemeCss(rawHtml)
-            WebResourceResponse(
-                "text/html",
-                "UTF-8",
-                ByteArrayInputStream(injected.toByteArray(Charsets.UTF_8))
-            )
+            val rawHtml = ChmNative.nativeReadHtmlUtf8(handle, path)
+            if (rawHtml == null) {
+                WebResourceResponse(
+                    "text/html",
+                    "UTF-8",
+                    404,
+                    "Not Found",
+                    emptyMap(),
+                    ByteArrayInputStream("<h3>Page not found: $path</h3>".toByteArray(Charsets.UTF_8))
+                )
+            } else {
+                val injected = injectReflowAndThemeCss(rawHtml)
+                WebResourceResponse(
+                    "text/html",
+                    "UTF-8",
+                    ByteArrayInputStream(injected.toByteArray(Charsets.UTF_8))
+                )
+            }
         } else {
-            val bytes = ChmNative.nativeReadFile(handle, path) ?: return null
-            val mime = guessMimeType(lower)
-            WebResourceResponse(mime, null, ByteArrayInputStream(bytes))
+            val bytes = ChmNative.nativeReadFile(handle, path)
+            if (bytes == null) {
+                WebResourceResponse(
+                    "application/octet-stream",
+                    null,
+                    404,
+                    "Not Found",
+                    emptyMap(),
+                    ByteArrayInputStream(ByteArray(0))
+                )
+            } else {
+                val mime = guessMimeType(lower)
+                WebResourceResponse(mime, null, ByteArrayInputStream(bytes))
+            }
         }
     }
 
@@ -730,10 +771,6 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    /**
-     * Displays Bookmarks with continuous UTF-8 left-to-right marquee spinner scrolling
-     * so long titles are always fully readable.
-     */
     private fun showBookmarksDialog() {
         if (currentFilePath.isBlank()) return
         val bookmarks = bookmarkManager.getBookmarks(currentFilePath).toMutableList()
